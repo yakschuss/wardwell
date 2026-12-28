@@ -3,6 +3,17 @@
 The owner runs these steps. An agent prepares the release commit but never
 tags or pushes a tag.
 
+## 0.14.3
+
+The steps are the ones for 0.13.0 below, with `0.14.3` in place of `0.13.0`.
+
+0.14.3 fixes a kanban rebuild that could leave a partial board when a server
+was killed or several started at once. Restart every open session after the
+upgrade. A server started before it keeps the old rebuild until it exits.
+
+A server that logs `ERROR: kanban journal unreadable` has kept that project's
+tickets as they were. Check that the named file is downloaded from iCloud.
+
 ## 0.14.0
 
 The steps are the ones for 0.13.0 below, with `0.14.0` in place of `0.13.0`.
