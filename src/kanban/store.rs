@@ -1,9 +1,10 @@
 use crate::kanban::events::{self, KanbanEvent};
-use rusqlite::{Connection, OptionalExtension};
+use crate::kanban::rebuild;
+use rusqlite::{Connection, ErrorCode, OptionalExtension};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct KanbanItem {
@@ -123,93 +124,16 @@ pub struct KanbanStore {
 }
 
 impl KanbanStore {
-    const SCHEMA_VERSION: i64 = 8;
-
     pub fn open(db_path: &Path, vault_root: PathBuf) -> Result<Self, KanbanError> {
         let groups = load_kanban_yml(&vault_root);
+        let mut conn = connect(db_path)?;
 
-        // Check schema version — wipe if stale (SQLite is just a cache)
-        if db_path.exists()
-            && let Ok(c) = Connection::open(db_path) {
-                let version: i64 = c.query_row(
-                    "SELECT COALESCE((SELECT version FROM kanban_schema_version), 0)", [], |r| r.get(0),
-                ).unwrap_or(0);
-                if version != Self::SCHEMA_VERSION {
-                    drop(c);
-                    let _ = std::fs::remove_file(db_path);
-                    let shm = db_path.with_extension("db-shm");
-                    let wal = db_path.with_extension("db-wal");
-                    let _ = std::fs::remove_file(shm);
-                    let _ = std::fs::remove_file(wal);
-                    eprintln!("wardwell: kanban schema v{version} → v{}, rebuilding from JSONL", Self::SCHEMA_VERSION);
-                }
+        if let Err(e) = rebuild::rebuild(&mut conn, &vault_root, false) {
+            if !rebuild::board_exists(&conn)? {
+                return Err(e);
             }
-
-        let conn = Connection::open(db_path)?;
-        let _: String = conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
-        conn.busy_timeout(Duration::from_secs(5))?;
-
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS kanban_schema_version (version INTEGER NOT NULL);"
-        )?;
-        let current: i64 = conn.query_row(
-            "SELECT COALESCE((SELECT version FROM kanban_schema_version), 0)", [], |r| r.get(0),
-        ).unwrap_or(0);
-        if current != Self::SCHEMA_VERSION {
-            conn.execute_batch("DELETE FROM kanban_schema_version;")?;
-            conn.execute("INSERT INTO kanban_schema_version (version) VALUES (?1)", rusqlite::params![Self::SCHEMA_VERSION])?;
+            eprintln!("wardwell: ERROR: kanban rebuild failed, serving the previous board (it may be out of date): {e}");
         }
-
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS kanban_projects (
-                project     TEXT PRIMARY KEY,
-                prefix      TEXT UNIQUE NOT NULL,
-                domain      TEXT NOT NULL,
-                next_id     INTEGER NOT NULL DEFAULT 1
-            );
-            CREATE TABLE IF NOT EXISTS kanban_items (
-                ticket_id    TEXT PRIMARY KEY,
-                project      TEXT NOT NULL,
-                title        TEXT NOT NULL,
-                description  TEXT,
-                status       TEXT NOT NULL DEFAULT 'backlog',
-                priority     TEXT NOT NULL DEFAULT 'medium',
-                assignee     TEXT,
-                deadline     TEXT,
-                source       TEXT,
-                epic         TEXT,
-                parent       TEXT,
-                position     INTEGER,
-                tags         TEXT DEFAULT '[]',
-                stage           TEXT,
-                waiting_on      TEXT,
-                waiting_summary TEXT,
-                waiting_since   TEXT,
-                created_at   TEXT NOT NULL,
-                updated_at   TEXT NOT NULL,
-                completed_at TEXT
-            );
-            CREATE TABLE IF NOT EXISTS kanban_notes (
-                id         INTEGER PRIMARY KEY AUTOINCREMENT,
-                ticket_id  TEXT NOT NULL,
-                text       TEXT NOT NULL,
-                author     TEXT,
-                created_at TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS kanban_attachments (
-                attachment_id TEXT PRIMARY KEY,
-                ticket_id    TEXT NOT NULL,
-                filename     TEXT NOT NULL,
-                mime_type    TEXT NOT NULL,
-                size         INTEGER NOT NULL,
-                storage_path TEXT NOT NULL,
-                created_at   TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_kanban_items_project ON kanban_items(project);
-            CREATE INDEX IF NOT EXISTS idx_kanban_items_status ON kanban_items(status);
-            CREATE INDEX IF NOT EXISTS idx_kanban_notes_ticket ON kanban_notes(ticket_id);
-            CREATE INDEX IF NOT EXISTS idx_kanban_attachments_ticket ON kanban_attachments(ticket_id);"
-        )?;
 
         let mut project_to_group = HashMap::new();
         for (group_name, projects) in &groups {
@@ -217,11 +141,7 @@ impl KanbanStore {
                 project_to_group.insert(proj.clone(), group_name.clone());
             }
         }
-        let store = Self { conn: Mutex::new(conn), vault_root, project_to_group };
-        if let Err(e) = store.rebuild_from_jsonl() {
-            eprintln!("wardwell: kanban rebuild warning (non-fatal): {e}");
-        }
-        Ok(store)
+        Ok(Self { conn: Mutex::new(conn), vault_root, project_to_group })
     }
 
     /// The ticket prefix `project` uses, or would use for its first ticket.
@@ -284,7 +204,7 @@ impl KanbanStore {
 
         // Update SQLite cache
         let conn = self.conn()?;
-        self.upsert_project(&conn, project, &prefix, domain, next_id + 1)?;
+        upsert_project(&conn, project, &prefix, domain, next_id + 1)?;
         let completed_at: Option<String> = if status == "done" { Some(now.clone()) } else { None };
         let tags_json = serde_json::to_string(&tags_vec).unwrap_or_else(|_| "[]".into());
         conn.execute(
@@ -945,78 +865,10 @@ impl KanbanStore {
 
     // ---- Rebuild SQLite from JSONL ----
 
+    /// Replace the board with a replay of the journals. On error the previous
+    /// board is still in place.
     pub fn rebuild_from_jsonl(&self) -> Result<(), KanbanError> {
-        let all = events::scan_all_jsonl(&self.vault_root);
-        let conn = self.conn()?;
-
-        conn.execute_batch(
-            "DROP TABLE IF EXISTS kanban_attachments;
-             DROP TABLE IF EXISTS kanban_notes;
-             DROP TABLE IF EXISTS kanban_items;
-             DROP TABLE IF EXISTS kanban_projects;"
-        )?;
-        // Recreate with current schema
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS kanban_projects (
-                project TEXT PRIMARY KEY, prefix TEXT UNIQUE NOT NULL,
-                domain TEXT NOT NULL, next_id INTEGER NOT NULL DEFAULT 1
-            );
-            CREATE TABLE IF NOT EXISTS kanban_items (
-                ticket_id TEXT PRIMARY KEY, project TEXT NOT NULL, title TEXT NOT NULL,
-                description TEXT, status TEXT NOT NULL DEFAULT 'backlog',
-                priority TEXT NOT NULL DEFAULT 'medium', assignee TEXT, deadline TEXT,
-                source TEXT, epic TEXT, parent TEXT, position INTEGER, tags TEXT DEFAULT '[]',
-                stage TEXT, waiting_on TEXT, waiting_summary TEXT, waiting_since TEXT,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL, completed_at TEXT
-            );
-            CREATE TABLE IF NOT EXISTS kanban_notes (
-                id INTEGER PRIMARY KEY AUTOINCREMENT, ticket_id TEXT NOT NULL,
-                text TEXT NOT NULL, author TEXT, created_at TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS kanban_attachments (
-                attachment_id TEXT PRIMARY KEY, ticket_id TEXT NOT NULL,
-                filename TEXT NOT NULL, mime_type TEXT NOT NULL, size INTEGER NOT NULL,
-                storage_path TEXT NOT NULL, created_at TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_kanban_items_project ON kanban_items(project);
-            CREATE INDEX IF NOT EXISTS idx_kanban_items_status ON kanban_items(status);
-            CREATE INDEX IF NOT EXISTS idx_kanban_notes_ticket ON kanban_notes(ticket_id);
-            CREATE INDEX IF NOT EXISTS idx_kanban_attachments_ticket ON kanban_attachments(ticket_id);"
-        )?;
-
-        for (domain, _project, evts) in &all {
-            let items = events::materialize(domain, evts);
-            for item in &items {
-                // Derive prefix from ticket_id
-                if let Some(dash) = item.ticket_id.find('-') {
-                    let prefix = &item.ticket_id[..dash];
-                    let num: i64 = item.ticket_id[dash + 1..].parse().unwrap_or(1);
-                    self.upsert_project(&conn, &item.project, prefix, &item.domain, num + 1)?;
-                }
-
-                let tags_json = serde_json::to_string(&item.tags).unwrap_or_else(|_| "[]".into());
-                conn.execute(
-                    "INSERT OR REPLACE INTO kanban_items (ticket_id, project, title, description, status, priority, assignee, deadline, source, epic, parent, position, tags, stage, waiting_on, waiting_summary, waiting_since, created_at, updated_at, completed_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
-                    rusqlite::params![item.ticket_id, item.project, item.title, item.description, item.status, item.priority, item.assignee, item.deadline, item.source, item.epic, item.parent, item.position, tags_json, item.stage, item.waiting_on, item.waiting_summary, item.waiting_since, item.created_at, item.updated_at, item.completed_at],
-                )?;
-
-                for note in &item.notes {
-                    conn.execute(
-                        "INSERT INTO kanban_notes (ticket_id, text, author, created_at) VALUES (?1,?2,?3,?4)",
-                        rusqlite::params![item.ticket_id, note.text, note.author, note.created_at],
-                    )?;
-                }
-                for att in &item.attachments {
-                    conn.execute(
-                        "INSERT OR REPLACE INTO kanban_attachments (attachment_id, ticket_id, filename, mime_type, size, storage_path, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7)",
-                        rusqlite::params![att.attachment_id, item.ticket_id, att.filename, att.mime_type, att.size, att.storage_path, att.created_at],
-                    )?;
-                }
-            }
-        }
-
-        Ok(())
+        rebuild::rebuild(&mut *self.conn()?, &self.vault_root, true)
     }
 
     // ---- Internal helpers ----
@@ -1190,7 +1042,7 @@ impl KanbanStore {
 
         if let Some((prefix, _)) = existing {
             // Get authoritative next_id from JSONL meta
-            let next = events::next_ticket_number(&self.vault_root, domain, project, &prefix);
+            let next = events::next_ticket_number(&self.vault_root, domain, project, &prefix)?;
             return Ok((prefix, next));
         }
 
@@ -1203,7 +1055,7 @@ impl KanbanStore {
                 "could not derive a unique prefix for project '{project}'; set an explicit prefix in config"
             )))?;
 
-        let next = events::next_ticket_number(&self.vault_root, domain, project, &prefix);
+        let next = events::next_ticket_number(&self.vault_root, domain, project, &prefix)?;
         Ok((prefix, next))
     }
 
@@ -1214,13 +1066,48 @@ impl KanbanStore {
             .map(|(p, _)| p.clone())
             .collect()
     }
+}
 
-    fn upsert_project(&self, conn: &Connection, project: &str, prefix: &str, domain: &str, next_id: i64) -> Result<(), KanbanError> {
-        conn.execute(
-            "INSERT INTO kanban_projects (project, prefix, domain, next_id) VALUES (?1,?2,?3,?4) ON CONFLICT(project) DO UPDATE SET next_id=MAX(next_id, excluded.next_id)",
-            rusqlite::params![project, prefix, domain, next_id],
-        )?;
-        Ok(())
+pub(super) fn upsert_project(conn: &Connection, project: &str, prefix: &str, domain: &str, next_id: i64) -> Result<(), KanbanError> {
+    conn.execute(
+        "INSERT INTO kanban_projects (project, prefix, domain, next_id) VALUES (?1,?2,?3,?4) ON CONFLICT(project) DO UPDATE SET next_id=MAX(next_id, excluded.next_id)",
+        rusqlite::params![project, prefix, domain, next_id],
+    )?;
+    Ok(())
+}
+
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Open the database in WAL mode. The file is deleted only when SQLite says it
+/// is not a usable database, never because it was locked: other servers may
+/// have it open.
+fn connect(db_path: &Path) -> Result<Connection, KanbanError> {
+    match try_connect(db_path) {
+        Err(e) if matches!(e.sqlite_error_code(), Some(ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt)) => {
+            eprintln!("wardwell: ERROR: kanban database is corrupt, recreating it from the journals: {e}");
+            for path in [db_path.to_path_buf(), db_path.with_extension("db-shm"), db_path.with_extension("db-wal")] {
+                let _ = std::fs::remove_file(path);
+            }
+            Ok(try_connect(db_path)?)
+        }
+        other => Ok(other?),
+    }
+}
+
+fn try_connect(db_path: &Path) -> Result<Connection, rusqlite::Error> {
+    let conn = Connection::open(db_path)?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    // Switching a new database to WAL can report "locked" without honoring the
+    // busy timeout when several processes do it at once.
+    let deadline = Instant::now() + BUSY_TIMEOUT;
+    loop {
+        match conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get::<_, String>(0)) {
+            Ok(_) => return Ok(conn),
+            Err(e) if e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => return Err(e),
+        }
     }
 }
 

@@ -5,6 +5,7 @@ pub mod plan;
 pub mod prefix;
 pub mod proposals;
 pub mod questions;
+mod rebuild;
 pub mod reality_check;
 pub mod relationships;
 pub mod status;

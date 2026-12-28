@@ -176,48 +176,54 @@ pub fn read_events(vault_root: &Path, domain: &str, project: &str) -> Vec<Kanban
 }
 
 pub fn read_events_from_path(path: &Path) -> Vec<KanbanEvent> {
-    let content = match std::fs::read_to_string(path) {
-        Ok(c) => c,
-        Err(_) => return vec![],
-    };
-    content
+    try_read_events(path).unwrap_or_default()
+}
+
+fn read_journal(path: &Path) -> std::io::Result<String> {
+    crate::kanban::jsonl::retry_transient(path, || std::fs::read_to_string(path))
+}
+
+fn try_read_events(path: &Path) -> std::io::Result<Vec<KanbanEvent>> {
+    Ok(read_journal(path)?
         .lines()
         .filter(|l| !l.is_empty())
         .filter(|l| !l.contains("\"_schema\""))
         .filter_map(|l| serde_json::from_str(l).ok())
-        .collect()
+        .collect())
 }
 
 /// Read the last line of a JSONL file looking for a meta entry with next_id.
-/// Falls back to scanning create events if no meta line found.
-pub fn next_ticket_number(vault_root: &Path, domain: &str, project: &str, prefix: &str) -> i64 {
+/// Falls back to scanning create events if no meta line found. An unreadable
+/// journal is an error: numbering from 1 again would overwrite real tickets.
+pub fn next_ticket_number(vault_root: &Path, domain: &str, project: &str, prefix: &str) -> std::io::Result<i64> {
     let path = jsonl_path(vault_root, domain, project);
-    if let Ok(content) = std::fs::read_to_string(&path) {
-        // Check last non-empty line for meta
-        for line in content.lines().rev() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() { continue; }
-            if let Ok(meta) = serde_json::from_str::<serde_json::Value>(trimmed)
-                && meta.get("_meta").is_some()
-                    && let Some(n) = meta.get("next_id").and_then(|v| v.as_i64()) {
-                        return n;
-                    }
-            break; // only check last non-empty line
-        }
-        // Fallback: scan create events
-        let prefix_dash = format!("{prefix}-");
-        let mut max = 0i64;
-        for line in content.lines() {
-            if let Ok(event) = serde_json::from_str::<KanbanEvent>(line)
-                && let KanbanEvent::Create { ticket_id, .. } = &event
-                    && let Some(num_str) = ticket_id.strip_prefix(&prefix_dash)
-                        && let Ok(n) = num_str.parse::<i64>()
-                            && n > max { max = n; }
-        }
-        max + 1
-    } else {
-        1
+    let content = match read_journal(&path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(1),
+        Err(e) => return Err(e),
+    };
+    // Check last non-empty line for meta
+    for line in content.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() { continue; }
+        if let Ok(meta) = serde_json::from_str::<serde_json::Value>(trimmed)
+            && meta.get("_meta").is_some()
+                && let Some(n) = meta.get("next_id").and_then(|v| v.as_i64()) {
+                    return Ok(n);
+                }
+        break; // only check last non-empty line
     }
+    // Fallback: scan create events
+    let prefix_dash = format!("{prefix}-");
+    let mut max = 0i64;
+    for line in content.lines() {
+        if let Ok(event) = serde_json::from_str::<KanbanEvent>(line)
+            && let KanbanEvent::Create { ticket_id, .. } = &event
+                && let Some(num_str) = ticket_id.strip_prefix(&prefix_dash)
+                    && let Ok(n) = num_str.parse::<i64>()
+                        && n > max { max = n; }
+    }
+    Ok(max + 1)
 }
 
 /// Append a meta line with the current next_id for fast lookup.
@@ -228,32 +234,149 @@ pub fn append_meta(vault_root: &Path, domain: &str, project: &str, prefix: &str,
 }
 
 pub fn scan_all_jsonl(vault_root: &Path) -> Vec<(String, String, Vec<KanbanEvent>)> {
-    let mut results = vec![];
-    let entries = match std::fs::read_dir(vault_root) {
-        Ok(e) => e,
-        Err(_) => return results,
-    };
-    for domain_entry in entries.flatten() {
-        if !domain_entry.path().is_dir() { continue; }
-        let domain_name = domain_entry.file_name().to_string_lossy().to_string();
-        if domain_name.starts_with('.') { continue; }
-        let projects = match std::fs::read_dir(domain_entry.path()) {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-        for proj_entry in projects.flatten() {
-            if !proj_entry.path().is_dir() { continue; }
-            let proj_name = proj_entry.file_name().to_string_lossy().to_string();
-            let jsonl = proj_entry.path().join("kanban.jsonl");
-            if jsonl.exists() {
-                let events = read_events_from_path(&jsonl);
-                if !events.is_empty() {
-                    results.push((domain_name.clone(), proj_name, events));
+    let Ok(mut scan) = JournalScan::new(vault_root, None) else { return vec![] };
+    scan.load();
+    scan.journals.into_iter()
+        .filter_map(|j| match j.events {
+            Some(Ok(events)) if !events.is_empty() => Some((j.domain, j.project, events)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Every `<domain>/<project>/kanban.jsonl` in the vault, including the ones
+/// that exist but cannot be read.
+#[derive(Debug, Default)]
+pub struct JournalScan {
+    journals: Vec<Journal>,
+    /// Domain folders that could not be listed: (domain, error).
+    unreadable_domains: Vec<(String, String)>,
+}
+
+#[derive(Debug)]
+struct Journal {
+    domain: String,
+    project: String,
+    path: PathBuf,
+    /// Size and modification time. Empty when they could not be read.
+    stamp: String,
+    /// `None` until loaded; `Some(Err)` when the journal cannot be read.
+    events: Option<Result<Vec<KanbanEvent>, String>>,
+}
+
+impl JournalScan {
+    /// List the journals without reading them. Events already loaded in
+    /// `previous` are reused for journals that have not changed since.
+    pub fn new(vault_root: &Path, previous: Option<JournalScan>) -> std::io::Result<Self> {
+        let mut loaded: HashMap<(PathBuf, String), Result<Vec<KanbanEvent>, String>> = previous
+            .map(|p| p.journals.into_iter().filter_map(|j| Some(((j.path, j.stamp), j.events?))).collect())
+            .unwrap_or_default();
+        let mut scan = Self::default();
+        for (domain, dir) in subdirectories(vault_root)? {
+            if domain.starts_with('.') { continue; }
+            let projects = match dir.and_then(|()| subdirectories(&vault_root.join(&domain))) {
+                Ok(projects) => projects,
+                Err(e) => {
+                    scan.unreadable_domains.push((domain, e.to_string()));
+                    continue;
                 }
+            };
+            for (project, dir) in projects {
+                let path = jsonl_path(vault_root, &domain, &project);
+                let (stamp, events) = match dir.and_then(|()| journal_stamp(&path)) {
+                    Ok(None) => continue,
+                    Ok(Some(stamp)) => {
+                        let events = loaded.remove(&(path.clone(), stamp.clone()));
+                        (stamp, events)
+                    }
+                    Err(e) => (String::new(), Some(Err(e.to_string()))),
+                };
+                scan.journals.push(Journal { domain: domain.clone(), project, path, stamp, events });
+            }
+        }
+        Ok(scan)
+    }
+
+    /// Read every journal that is not loaded yet.
+    pub fn load(&mut self) {
+        for journal in &mut self.journals {
+            if journal.events.is_none() {
+                journal.events = Some(try_read_events(&journal.path).map_err(|e| e.to_string()));
             }
         }
     }
-    results
+
+    pub fn readable(&self) -> impl Iterator<Item = (&str, &str, &[KanbanEvent])> {
+        self.journals.iter().filter_map(|j| match &j.events {
+            Some(Ok(events)) => Some((j.domain.as_str(), j.project.as_str(), events.as_slice())),
+            _ => None,
+        })
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.unreadable_domains.is_empty() && self.journals.iter().all(|j| matches!(j.events, Some(Ok(_))))
+    }
+
+    /// Whether any journal of `project` could not be read.
+    pub fn is_unreadable(&self, domain: Option<&str>, project: &str) -> bool {
+        self.journals.iter().any(|j| j.project == project && matches!(j.events, Some(Err(_))))
+            || self.unreadable_domains.iter().any(|(d, _)| Some(d.as_str()) == domain)
+    }
+
+    pub fn problems(&self) -> Vec<String> {
+        let journals = self.journals.iter().filter_map(|j| match &j.events {
+            Some(Err(e)) => Some(format!("{}: {e}", j.path.display())),
+            _ => None,
+        });
+        self.unreadable_domains.iter().map(|(d, e)| format!("{d}/: {e}")).chain(journals).collect()
+    }
+
+    /// One sorted line per journal, which changes when any journal does.
+    pub fn stamps(&self) -> Vec<String> {
+        let mut lines: Vec<String> = self.journals.iter()
+            .map(|j| format!("{}/{} {}", j.domain, j.project, j.stamp))
+            .chain(self.unreadable_domains.iter().map(|(d, _)| format!("{d}/ unreadable")))
+            .collect();
+        lines.sort();
+        lines
+    }
+}
+
+/// The subdirectories of `dir`, following symlinks. An entry whose type cannot
+/// be determined is returned with the error.
+fn subdirectories(dir: &Path) -> std::io::Result<Vec<(String, std::io::Result<()>)>> {
+    let mut found = vec![];
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        match std::fs::metadata(entry.path()) {
+            Ok(meta) if meta.is_dir() => found.push((name, Ok(()))),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => found.push((name, Err(e))),
+        }
+    }
+    Ok(found)
+}
+
+/// `None` when there is no journal. A journal always has a header line, so an
+/// empty one, or an iCloud placeholder in its place, is an error.
+fn journal_stamp(path: &Path) -> std::io::Result<Option<String>> {
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if path.with_file_name(".kanban.jsonl.icloud").exists() {
+                return Err(std::io::Error::other("not downloaded from iCloud"));
+            }
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
+    if meta.len() == 0 {
+        return Err(std::io::Error::other("file is empty"));
+    }
+    let modified = meta.modified()?.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    Ok(Some(format!("{} {}", meta.len(), modified.as_nanos())))
 }
 
 /// Materialized item state from replaying events.
@@ -664,7 +787,7 @@ mod tests {
         append_event(vault, "personal", "shulops", &event).unwrap();
         append_meta(vault, "personal", "shulops", "SH", 2).unwrap();
 
-        assert_eq!(next_ticket_number(vault, "personal", "shulops", "SH"), 2);
+        assert_eq!(next_ticket_number(vault, "personal", "shulops", "SH").unwrap(), 2);
     }
 
     #[test]
@@ -684,13 +807,13 @@ mod tests {
         };
         append_event(vault, "personal", "shulops", &event).unwrap();
 
-        assert_eq!(next_ticket_number(vault, "personal", "shulops", "SH"), 4);
+        assert_eq!(next_ticket_number(vault, "personal", "shulops", "SH").unwrap(), 4);
     }
 
     #[test]
     fn next_ticket_number_empty() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(next_ticket_number(dir.path(), "personal", "shulops", "SH"), 1);
+        assert_eq!(next_ticket_number(dir.path(), "personal", "shulops", "SH").unwrap(), 1);
     }
 
     #[test]
